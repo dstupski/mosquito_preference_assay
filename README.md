@@ -1358,6 +1358,45 @@ The video bag is still a spawned recorder and still pays that 180–520 ms
 mean carrying ~620 MB/s for the whole armed period, which is the cost the
 trigger-start design exists to avoid.
 
+**In practice it paid far more.** Across 172 trials (2026-10-06..11-03) the
+first video frame landed 0.17–3.6 s after the trigger (median 0.81 s): process
+start is a steady ~0.19 s, the rest is DDS discovery of the camera topics,
+spread evenly over 0–3 s (Fast DDS's 3 s announcement period). When the video
+started more than 1 s late, offline tracking found the triggering mosquito in
+~30% of trials, against ~70% within 1 s.
+
+#### `video_mode:=snapshot` — no start-up gap, plus the seconds before the trigger
+
+```
+launch       ──> one `ros2 bag record --snapshot-mode` subscribes to the cameras
+                 and keeps the newest video_buffer_gb of frames in RAM (a ring
+                 buffer: memory is capped no matter how long the animal takes)
+trigger      ──> nothing to start -- the frames are already arriving
+trial ends   ──> /rosbag2_recorder/snapshot writes the buffer = the whole trial
+                 plus the seconds before the trigger; the folder is moved to
+                 <run>/video; the next buffer is spawned once the write is done
+```
+
+* **Size the buffer** for trial + pre-trigger time: two 1440×1080 mono8 feeds
+  are ~311 MB/s at 100 fps, so the 6.5 GB default holds ~21 s (15 s trial +
+  ~6 s before the trigger). At 200 fps that is only ~10 s — raise it. After
+  every trial the recorder logs the coverage and an **ERROR if the video starts
+  after the trigger**:
+  `video bag written in 24.1 s: 4310 frames, from 6.12 s before the trigger to +0.00 s after the trial ended`
+* **RAM**: the buffer, ~2× while a snapshot is being written.
+* **Between animals** wait for `video buffer READY` (also latched on
+  `/trial_recorder/video_ready`) before re-arming: the next buffer starts only
+  after the previous video is on disk, and a trigger before that has no video.
+* **Ctrl-C mid-trial** still saves that trial's video; at shutdown the node
+  waits (up to `video_write_timeout`, launch gives it that long before SIGTERM)
+  for writes to finish. An unused idle buffer is removed.
+* Only one `ros2 bag record` may run at a time in this mode: rosbag2 0.15.12
+  cannot rename its node, so the snapshot service name is fixed.
+* The video bag now starts **before** the trigger. Offline analysis must seed
+  the mosquito at the trigger frame, not at the first video frame.
+
+`spawn` stays the default until snapshot mode has been checked on the rig.
+
 Subscribing early means the **latched** topics need care, and this is the part
 to preserve if you touch that node. `experiment_info`, `trial_start` and
 `stimulus_state` are published once, before the trigger. A spawned recorder
@@ -1428,6 +1467,9 @@ video topics    : /cam_sync/cam0/image_raw, /cam_sync/cam1/image_raw
 | `monitor` / `fullscreen` | *from params file* | |
 | `detector_delay` | `4.0` | backstop; the arming gate is the real guard |
 | `record_video` | `true` | `false` = assay topics only |
+| `video_mode` | `spawn` | `snapshot` = ring-buffer recorder subscribed before the trigger (see above) |
+| `video_buffer_gb` | `6.5` | snapshot ring buffer; must hold trial + pre-trigger time |
+| `video_write_timeout` | `180` | seconds allowed to write a snapshot to disk |
 | `record` | `true` | `false` = dry run, no bags |
 | `master_seed` | *from params file* | |
 

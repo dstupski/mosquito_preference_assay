@@ -68,6 +68,18 @@ Arguments
                                 exiting, so the projector does not go dark
                                 between animals. Ctrl-C closes the bags.
     record_video     true       false = assay topics only
+    video_mode       spawn      spawn = start the video recorder at the trigger
+                                (0.2-3.6 s before the first frame lands);
+                                snapshot = keep one recorder subscribed with a
+                                RAM ring buffer and write it when the trial
+                                ends -- no start-up gap, and the seconds
+                                BEFORE the trigger are kept too
+    video_buffer_gb  6.5        snapshot mode: ring buffer size. Must hold the
+                                trial plus the pre-trigger time you want:
+                                ~311 MB/s at 100 fps (6.5 GB = ~21 s), ~622
+                                MB/s at 200 fps. Peak RAM is ~2x this
+    video_write_timeout 180     snapshot mode: seconds allowed for writing the
+                                buffer to disk after a trial
     record           true       false = no bags at all (dry run)
     trigger_topic    /arena/mosquito_present
 """
@@ -131,6 +143,9 @@ def generate_launch_description():
         DeclareLaunchArgument("hold_after_trial", default_value=""),
         DeclareLaunchArgument("record_video", default_value="true"),
         DeclareLaunchArgument("record", default_value="true"),
+        DeclareLaunchArgument("video_mode", default_value="spawn"),
+        DeclareLaunchArgument("video_buffer_gb", default_value="6.5"),
+        DeclareLaunchArgument("video_write_timeout", default_value="180"),
         DeclareLaunchArgument("trigger_topic", default_value=DEFAULT_TRIGGER_TOPIC),
     ]
 
@@ -236,10 +251,21 @@ def generate_launch_description():
         exclude = "|".join(t for t in video_topics) or "^$"
         want_video = PythonExpression(
             ["'", LaunchConfiguration("record_video"), "'.lower() == 'true'"])
+        video_mode = _arg(context, "video_mode") or "spawn"
+        write_timeout = float(_arg(context, "video_write_timeout") or 180)
+        if video_mode == "snapshot":
+            notes.append(LogInfo(msg=(
+                f"video mode      : snapshot -- {_arg(context, 'video_buffer_gb')} GB ring "
+                f"buffer, subscribed from launch. Wait for 'video buffer READY' "
+                f"before introducing an animal or re-arming.")))
         recorder = Node(
             package="mosquito_preference_assay", executable="trial_recorder",
             name="trial_recorder", output="screen",
             condition=IfCondition(recording),
+            # At shutdown it may still be writing a multi-GB snapshot: give it
+            # that long before launch escalates SIGINT -> SIGTERM -> SIGKILL
+            # (default 5 s), or the trial's video folder is never moved into place.
+            sigterm_timeout=str(int(write_timeout + 30)),
             parameters=[{"trigger_topic": trigger_topic,
                          "trigger_msg_type": "string",
                          "save_dir": save_dir,
@@ -247,7 +273,10 @@ def generate_launch_description():
                          "assay_exclude": exclude,
                          "record_video": ParameterValue(want_video,
                                                         value_type=bool),
-                         "video_topics": video_topics}])
+                         "video_topics": video_topics,
+                         "video_mode": video_mode,
+                         "video_buffer_gb": float(_arg(context, "video_buffer_gb") or 6.5),
+                         "video_write_timeout": write_timeout}])
 
         # The sketch exiting is what ends the run: it closes both bags. Target
         # that process specifically -- an untargeted handler would also fire if

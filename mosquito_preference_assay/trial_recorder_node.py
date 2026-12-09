@@ -36,6 +36,41 @@ to ~620 MB/s of camera data for the whole armed period -- however long the
 animal takes to arrive -- which is the cost the trigger-start design exists to
 avoid. It keeps its 170-520 ms.
 
+That estimate did not hold up. In the 172 trials recorded 2026-10-06..11-03,
+the spawned video recorder took 0.17-3.6 s (median 0.81 s) to deliver its
+first frame. Process start is a steady ~0.19 s; the rest is DDS discovery
+of the camera topics, spread evenly over 0-3 s -- the signature of waiting
+out Fast DDS's 3 s participant-announcement period. When the video started
+more than 1 s late, the offline tracker found the triggering mosquito in only
+~30% of trials, against ~70% when it started within 1 s.
+
+So there is a second video mode, `video_mode: snapshot`:
+
+    launch      ──> ONE `ros2 bag record --snapshot-mode` is spawned and
+                    subscribes while the rig sits armed. It keeps only the
+                    most recent `video_buffer_gb` of frames in RAM (a ring
+                    buffer: memory is capped, however long the wait), and
+                    writes nothing.
+    trigger     ──> nothing to start; the frames are already arriving
+    trial ends  ──> /rosbag2_recorder/snapshot writes the buffer, which holds
+                    the whole trial plus the seconds BEFORE the trigger, then
+                    the recorder is SIGINTed and its folder is moved to
+                    <run>/video. The next buffer is spawned once that write is
+                    done, so it has the whole animal swap to discover.
+
+Size the buffer for trial + pre-trigger time at the camera rate: two
+1440x1080 mono8 feeds are ~311 MB/s at 100 fps, so the 6.5 GB default holds
+~21 s (15 s trial + ~6 s before the trigger). At 200 fps it would hold only
+~10 s -- after every trial the node checks what was written and logs an ERROR
+if the video starts after the trigger. Peak RAM is about twice the buffer
+while a snapshot is written. Measured on rosbag2 0.15.12 with synthetic feeds:
+memory stays flat at the cap while waiting, the snapshot holds exactly the
+last buffer's worth of frames up to the call with no gaps, and frames arriving
+after the call are not written.
+
+`spawn` (the old behaviour) stays the default until snapshot mode has been
+checked on the rig.
+
 rosbag2 0.15.12 offers no pause/resume service and its keyboard control is
 dead under a launch file, so the child recorder is stopped with SIGINT --
 never kill, which would leave a bag with no metadata.yaml that `ros2 bag info`
@@ -49,14 +84,20 @@ import datetime
 import json
 import os
 import re
+import shutil
 import signal
+import sqlite3
 import subprocess
+import threading
 import time
 
 import rclpy
 import rosbag2_py
+from rcl_interfaces.msg import Log
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
+from rosbag2_interfaces.srv import Snapshot
 from rosidl_runtime_py.utilities import get_message
 from std_msgs.msg import Bool, String
 
@@ -230,11 +271,19 @@ class Recorder:
         self.node.get_logger().info(
             f"  {self.name} bag -> {self.bag_dir} (pid {self.proc.pid})")
 
+    @property
+    def active(self):
+        """True while a trial's video is being recorded."""
+        return self.proc is not None
+
     def reset(self):
         self.proc = None
         self.bag_dir = None
         self.closed = False
         self.started_at = None
+
+    def shutdown(self, timeout):
+        self.stop(timeout)
 
     def stop(self, timeout):
         if self.closed:
@@ -254,6 +303,270 @@ class Recorder:
                 f"{self.name} recorder did not finish within {timeout} s -- "
                 f"killing it; that bag may lack metadata.yaml")
             self.proc.kill()
+
+
+def bag_span(bag_dir):
+    """(first_ns, last_ns, n_messages) over every .db3 in a bag directory."""
+    first, last, n = None, None, 0
+    for name in sorted(os.listdir(bag_dir)):
+        if not name.endswith(".db3"):
+            continue
+        con = sqlite3.connect(f"file:{os.path.join(bag_dir, name)}?mode=ro", uri=True)
+        try:
+            lo, hi, k = con.execute(
+                "select min(timestamp), max(timestamp), count(*) from messages").fetchone()
+        finally:
+            con.close()
+        if k:
+            first = lo if first is None else min(first, lo)
+            last = hi if last is None else max(last, hi)
+            n += k
+    return first, last, n
+
+
+class SnapshotVideoRecorder:
+    """The camera feeds via ONE long-lived snapshot-mode recorder per trial,
+    spawned BEFORE the trigger -- see the module docstring.
+
+    Lifecycle of one recorder process:
+        spawn (launch, or once the previous trial's video is written)
+          -> subscribed: ~/video_ready goes true, buffer starts filling
+          -> trigger: start() just notes the trial's video path and the time
+          -> trial complete: stop() calls the snapshot service, then SIGINTs;
+             a thread waits for the write, moves the folder to <run>/video,
+             checks the video covers the trigger, and spawns the next one.
+
+    rosbag2 0.15.12 has no option to rename its node, so the service is always
+    /rosbag2_recorder/snapshot and at most one recorder may exist at a time --
+    which is also what keeps peak RAM at one buffer (x2 while writing).
+    """
+
+    SERVICE = "/rosbag2_recorder/snapshot"
+    READY_LINE = "All requested topics are subscribed"
+
+    def __init__(self, node, topics, save_dir, buffer_bytes, write_timeout):
+        self.node = node
+        self.topics = list(topics)
+        self.save_dir = save_dir
+        self.buffer_bytes = int(buffer_bytes)
+        self.write_timeout = float(write_timeout)
+        self.proc = None              # the recorder currently BUFFERING
+        self.buffer_dir = None
+        self.spawned_at = None
+        self.ready_at = None
+        self.bag_dir = None           # <run>/video, set at the trigger, cleared at re-arm
+        self.trigger_wall = None
+        self.closed = False
+        self._k = 0
+        self._shutting_down = False
+        self._writers = []            # threads finishing earlier trials' videos
+        self.client = node.create_client(Snapshot, self.SERVICE)
+        self.ready_pub = node.create_publisher(Bool, "~/video_ready", _LATCHED_QOS)
+        node.create_subscription(Log, "/rosout", self._on_rosout, 100)
+        node.create_timer(2.0, self._check_ready)
+        self._publish_ready(False)
+        self.spawn()
+
+    @property
+    def log(self):
+        return self.node.get_logger()
+
+    @property
+    def active(self):
+        """True from the trigger until the trial's video is handed off."""
+        return self.bag_dir is not None and not self.closed
+
+    def _publish_ready(self, ready):
+        self.ready_pub.publish(Bool(data=bool(ready)))
+
+    # ------------------------------------------------------------ buffering
+    def spawn(self):
+        if self._shutting_down or self.proc is not None:
+            return
+        self._k += 1
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Same filesystem as the run folders, so the move at the end is a rename.
+        self.buffer_dir = os.path.join(self.save_dir, f"video_buffer_{stamp}_{self._k}")
+        os.makedirs(self.save_dir, exist_ok=True)
+        cmd = (["ros2", "bag", "record", "--snapshot-mode",
+                "--max-cache-size", str(self.buffer_bytes), "-o", self.buffer_dir]
+               + self.topics)
+        self.spawned_at, self.ready_at = time.time(), None
+        self.proc = subprocess.Popen(cmd, start_new_session=True)
+        self._publish_ready(False)
+        self.log.info(
+            f"video buffer: recorder spawned (pid {self.proc.pid}), "
+            f"{self.buffer_bytes / 1e9:.1f} GB ring buffer -> {self.buffer_dir}")
+
+    def _on_rosout(self, msg):
+        if (self.proc is not None and self.ready_at is None
+                and msg.name == "rosbag2_recorder" and self.READY_LINE in msg.msg):
+            self.ready_at = time.time()
+            self._publish_ready(True)
+            self.log.info(
+                f"video buffer READY: subscribed {self.ready_at - self.spawned_at:.2f} s "
+                f"after spawn -- frames from now on are kept")
+
+    def _check_ready(self):
+        """Every 2 s: a buffer recorder that died (before or after subscribing)
+        would otherwise go unnoticed until a trigger finds no video."""
+        if self.proc is None or self._shutting_down:
+            return
+        if self.proc.poll() is not None:
+            self.log.error(f"video buffer recorder exited unexpectedly (code "
+                           f"{self.proc.returncode}){' mid-trial' if self.active else ''} "
+                           f"-- respawning; frames before now are lost")
+            dead = self.buffer_dir
+            try:                             # never snapshotted: should hold nothing
+                if not self.active and os.path.isdir(dead) and bag_span(dead)[2] == 0:
+                    shutil.rmtree(dead)
+            except (OSError, sqlite3.Error) as exc:
+                self.log.warn(f"could not check/remove dead buffer {dead}: {exc}")
+            self.proc = None
+            self._publish_ready(False)
+            self.spawn()
+        elif self.ready_at is None and time.time() - self.spawned_at > 10.0:
+            self.log.warn(f"video buffer not subscribed {time.time() - self.spawned_at:.0f} s "
+                          f"after spawn -- are the cameras publishing {self.topics}?",
+                          throttle_duration_sec=10.0)
+
+    # ------------------------------------------------------------ the trial
+    def start(self, bag_dir):
+        """`bag_dir` is where this trial's video bag must end up (<run>/video),
+        as for Recorder.start."""
+        self.bag_dir = bag_dir
+        self.trigger_wall = time.time()
+        if self.proc is None or self.proc.poll() is not None:
+            self.log.error("TRIGGER with NO video buffer running (the previous trial's "
+                           "video is probably still being written) -- this trial will "
+                           "have NO video. Wait for 'video buffer READY' before "
+                           "re-arming.")
+        elif self.ready_at is None:
+            self.log.warn("TRIGGER before the video buffer subscribed -- the video "
+                          "will start late")
+        else:
+            self.log.info(f"  video: buffer live for {self.trigger_wall - self.ready_at:.1f} s "
+                          f"before the trigger, nothing to start")
+
+    def stop(self, timeout=None, block=False):
+        """Trial over: snapshot, then hand the recorder to a writer thread.
+        Never blocks the executor unless `block` (used at shutdown, after
+        spin has returned)."""
+        if self.closed:
+            return
+        self.closed = True
+        if self.bag_dir is None or self.proc is None or self.proc.poll() is not None:
+            return
+        job = dict(proc=self.proc, buffer_dir=self.buffer_dir, bag_dir=self.bag_dir,
+                   trigger=self.trigger_wall, complete=time.time())
+        self.proc = None                 # this recorder now belongs to the trial
+        self._publish_ready(False)
+        if not self.client.service_is_ready():
+            self.log.error(f"{self.SERVICE} not available -- this trial's video is LOST")
+            self._finish(job, snapshot_ok=False)
+            return
+        fut = self.client.call_async(Snapshot.Request())
+        if block:
+            rclpy.spin_until_future_complete(self.node, fut, timeout_sec=10.0)
+            self._after_snapshot(fut, job)
+        else:
+            fut.add_done_callback(lambda f: self._after_snapshot(f, job))
+
+    def _after_snapshot(self, fut, job):
+        ok = fut.done() and fut.result() is not None and fut.result().success
+        if not ok:
+            self.log.error("snapshot service call failed -- this trial's video is LOST")
+        self._finish(job, snapshot_ok=ok)
+
+    def _finish(self, job, snapshot_ok):
+        # SIGINT straight away: the recorder finishes writing the snapshot
+        # before it exits (verified), and frames after the call are not kept.
+        job["proc"].send_signal(signal.SIGINT)
+        self.log.info(f"  video: snapshot requested, writing "
+                      f"~{self.buffer_bytes / 1e9:.1f} GB in the background "
+                      f"(pid {job['proc'].pid})")
+        t = threading.Thread(target=self._write_and_respawn, args=(job, snapshot_ok),
+                             daemon=False)
+        self._writers.append(t)
+        t.start()
+
+    def _write_and_respawn(self, job, snapshot_ok):
+        proc, t0 = job["proc"], time.time()
+        try:
+            proc.wait(timeout=self.write_timeout)
+        except subprocess.TimeoutExpired:
+            self.log.error(f"video recorder still writing after {self.write_timeout:.0f} s "
+                           f"-- killing it; {job['buffer_dir']} may lack metadata.yaml")
+            proc.kill()
+            proc.wait()
+        try:
+            self._hand_off(job, snapshot_ok, time.time() - t0)
+        except Exception as exc:                       # noqa: BLE001
+            self.log.error(f"video hand-off failed: {exc!r}; the bag is still at "
+                           f"{job['buffer_dir']}")
+        finally:
+            self.spawn()
+
+    def _hand_off(self, job, snapshot_ok, took):
+        src, dst = job["buffer_dir"], job["bag_dir"]
+        first, last, n = bag_span(src) if os.path.isdir(src) else (None, None, 0)
+        if not snapshot_ok or n == 0:
+            self.log.error(f"video: nothing written for {dst} "
+                           f"(left in place: {src})")
+            return
+        if os.path.exists(dst):
+            raise FileExistsError(f"{dst} already exists")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.rename(src, dst)
+        pre = job["trigger"] - first / 1e9
+        post = last / 1e9 - job["complete"]
+        self.log.info(f"  video bag written in {took:.1f} s: {n} frames, from "
+                      f"{pre:.2f} s before the trigger to {post:+.2f} s after the "
+                      f"trial ended -> {dst}")
+        if pre < 0:
+            self.log.error(f"video starts {-pre:.2f} s AFTER the trigger: the ring buffer "
+                           f"is too small for this trial at this frame rate -- raise "
+                           f"video_buffer_gb")
+        if post < -1.0:
+            self.log.warn(f"video ends {-post:.2f} s BEFORE the trial ended -- did the "
+                          f"cameras stop publishing?")
+
+    def reset(self):
+        """Re-armed: forget the finished trial. The buffer is already being
+        refilled (or will be, once the previous video is written)."""
+        self.bag_dir = None
+        self.trigger_wall = None
+        self.closed = False
+
+    # ------------------------------------------------------------ shutdown
+    def shutdown(self, timeout=None):
+        """Mid-trial: save it. Idle: stop the empty buffer and remove it."""
+        self._shutting_down = True
+        if self.active:
+            self.log.info("shutting down mid-trial -- saving this trial's video first")
+            self.stop(block=True)
+        elif self.proc is not None:
+            proc, buf = self.proc, self.buffer_dir
+            self.proc = None
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=30.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            # Never snapshotted, so it should hold no frames; check, don't assume.
+            n = bag_span(buf)[2] if os.path.isdir(buf) else 0
+            if n == 0 and os.path.isdir(buf):
+                shutil.rmtree(buf)
+            elif n:
+                self.log.warn(f"idle video buffer unexpectedly holds {n} frames; kept: {buf}")
+        busy = [t for t in self._writers if t.is_alive()]
+        if busy:
+            self.log.info(f"waiting for {len(busy)} video bag(s) to finish writing "
+                          f"(up to {self.write_timeout:.0f} s)...")
+        for t in busy:
+            t.join(self.write_timeout + 5.0)
+        self._publish_ready(False)
 
 
 class TrialRecorderNode(Node):
@@ -291,9 +604,22 @@ class TrialRecorderNode(Node):
             # the bag it started.
             critical.append((self.trigger_topic, "std_msgs/msg/String", True))
 
+        # spawn    = start `ros2 bag record` at the trigger (0.2-3.6 s late)
+        # snapshot = one ring-buffer recorder subscribed before the trigger
+        self.video_mode = str(self.declare_parameter("video_mode", "spawn").value).strip()
+        buffer_gb = float(self.declare_parameter("video_buffer_gb", 6.5).value)
+        write_timeout = float(self.declare_parameter("video_write_timeout", 180.0).value)
+        if self.video_mode not in ("spawn", "snapshot"):
+            raise ValueError(f"video_mode must be 'spawn' or 'snapshot', got {self.video_mode!r}")
+
         self.assay = AssayWriter(self, critical, exclude,
                                  enabled=bool(self.save_dir))
-        self.video = Recorder(self, "video", video_topics)
+        if self.video_mode == "snapshot" and self.want_video and self.save_dir:
+            self.video = SnapshotVideoRecorder(
+                self, video_topics, os.path.abspath(os.path.expanduser(self.save_dir)),
+                buffer_gb * 1e9, write_timeout)
+        else:
+            self.video = Recorder(self, "video", video_topics)
         self.trial_no = 0
         self._grace_timer = None
         # Set when completion is first SEEN, not when the bag closes: between
@@ -313,13 +639,14 @@ class TrialRecorderNode(Node):
             f"  each trial -> {self.save_dir or '(recording disabled)'}/"
             f"{self.run_name}_<timestamp>/{{assay,video}}\n"
             f"  video topics: "
-            f"{', '.join(video_topics) if self.want_video else '(video off)'}")
+            f"{', '.join(video_topics) if self.want_video else '(video off)'}"
+            f"{f' [video_mode={self.video_mode}]' if self.want_video else ''}")
 
     def _on_trigger(self, msg):
         # A Bool trigger counts only when True; a String event always does.
         if isinstance(msg, Bool) and not msg.data:
             return
-        if self.assay.writer is not None or self.video.proc is not None:
+        if self.assay.writer is not None or self.video.active:
             return                          # this trial already has its bags
         if not self.save_dir:
             self.get_logger().info("TRIGGER -- recording disabled, nothing written")
@@ -370,14 +697,26 @@ class TrialRecorderNode(Node):
         self.assay.stop()
 
     def stop_all(self):
-        if self.assay.writer is None and self.video.proc is None:
+        if self.assay.writer is None and not self.video.active:
             self.get_logger().info("no trigger fired -- no bags written")
-        self.video.stop(self.stop_timeout)
+        self.video.shutdown(self.stop_timeout)
         self.assay.stop()
 
 
+def _sigterm_as_interrupt(*_):
+    raise KeyboardInterrupt
+
+
 def main(args=None):
-    rclpy.init(args=args)
+    # rclpy's own SIGINT handler would shut the context down before stop_all()
+    # runs, and in snapshot mode stop_all() still needs it: a Ctrl-C mid-trial
+    # must call the snapshot service, or that trial's video is never written.
+    # So SIGINT stays a plain KeyboardInterrupt and SIGTERM is made one too.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    # Set both explicitly: a process started with SIGINT ignored (any
+    # background job of a non-interactive shell) would otherwise never stop.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, _sigterm_as_interrupt)
     node = TrialRecorderNode()
     try:
         rclpy.spin(node)
