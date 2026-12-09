@@ -1378,12 +1378,14 @@ trial ends   ──> /rosbag2_recorder/snapshot writes the buffer = the whole tr
 ```
 
 * **Size the buffer** for trial + pre-trigger time: two 1440×1080 mono8 feeds
-  are ~311 MB/s at 100 fps, so the 6.5 GB default holds ~21 s (15 s trial +
-  ~6 s before the trigger). At 200 fps that is only ~10 s — raise it. After
+  are ~311 MB/s at 100 fps, so the 5.5 GB default holds ~17.7 s (15 s trial +
+  ~2.7 s before the trigger; don't go below ~4.9 GB). At 200 fps that is only
+  ~9 s — raise it. After
   every trial the recorder logs the coverage and an **ERROR if the video starts
   after the trigger**:
-  `video bag written in 24.1 s: 4310 frames, from 6.12 s before the trigger to +0.00 s after the trial ended`
-* **RAM**: the buffer, ~2× while a snapshot is being written.
+  `video bag written in 20.3 s: 3540 frames, from 2.71 s before the trigger to +0.00 s after the trial ended`
+* **RAM**: the buffer, ~2× while a snapshot is being written (~11 GB at the
+  default). The node warns at start-up if that exceeds the RAM available.
 * **Between animals** wait for `video buffer READY` (also latched on
   `/trial_recorder/video_ready`) before re-arming: the next buffer starts only
   after the previous video is on disk, and a trigger before that has no video.
@@ -1468,7 +1470,7 @@ video topics    : /cam_sync/cam0/image_raw, /cam_sync/cam1/image_raw
 | `detector_delay` | `4.0` | backstop; the arming gate is the real guard |
 | `record_video` | `true` | `false` = assay topics only |
 | `video_mode` | `spawn` | `snapshot` = ring-buffer recorder subscribed before the trigger (see above) |
-| `video_buffer_gb` | `6.5` | snapshot ring buffer; must hold trial + pre-trigger time |
+| `video_buffer_gb` | `5.5` | snapshot ring buffer; must hold trial + pre-trigger time |
 | `video_write_timeout` | `180` | seconds allowed to write a snapshot to disk |
 | `record` | `true` | `false` = dry run, no bags |
 | `master_seed` | *from params file* | |

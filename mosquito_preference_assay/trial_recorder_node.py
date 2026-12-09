@@ -59,11 +59,13 @@ So there is a second video mode, `video_mode: snapshot`:
                     done, so it has the whole animal swap to discover.
 
 Size the buffer for trial + pre-trigger time at the camera rate: two
-1440x1080 mono8 feeds are ~311 MB/s at 100 fps, so the 6.5 GB default holds
-~21 s (15 s trial + ~6 s before the trigger). At 200 fps it would hold only
-~10 s -- after every trial the node checks what was written and logs an ERROR
-if the video starts after the trigger. Peak RAM is about twice the buffer
-while a snapshot is written. Measured on rosbag2 0.15.12 with synthetic feeds:
+1440x1080 mono8 feeds are ~311 MB/s at 100 fps, so the 5.5 GB default holds
+~17.7 s (15 s trial + ~2.7 s before the trigger; 5.0 GB would leave only ~1 s).
+At 200 fps it would hold only ~9 s -- after every trial the node checks what
+was written and logs an ERROR if the video starts after the trigger. Peak RAM
+is about twice the buffer while a snapshot is written (~11 GB at the
+default); at start-up the node warns if that is more than the RAM currently
+available. Measured on rosbag2 0.15.12 with synthetic feeds:
 memory stays flat at the cap while waiting, the snapshot holds exactly the
 last buffer's worth of frames up to the call with no gaps, and frames arriving
 after the call are not written.
@@ -322,6 +324,34 @@ def bag_span(bag_dir):
             last = hi if last is None else max(last, hi)
             n += k
     return first, last, n
+
+
+def _mem_available_gb():
+    """MemAvailable from /proc/meminfo in GB, or None if unreadable."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024 / 1e9
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _check_ram(logger, buffer_gb):
+    """Warn when the snapshot peak (~2x the buffer) exceeds available RAM."""
+    avail = _mem_available_gb()
+    if avail is None:
+        return
+    peak = 2.0 * buffer_gb
+    msg = (f"video_buffer_gb={buffer_gb:g}: peak RAM while a snapshot is "
+           f"written is ~{peak:.1f} GB; {avail:.1f} GB available now")
+    if peak > avail:
+        logger.warn(msg + " -- the machine may swap or the OOM killer may "
+                    "stop the recorder. Close other programs or lower "
+                    "video_buffer_gb (>= 4.9 GB for a 15 s trial at 100 fps).")
+    else:
+        logger.info(msg)
 
 
 class SnapshotVideoRecorder:
@@ -607,7 +637,7 @@ class TrialRecorderNode(Node):
         # spawn    = start `ros2 bag record` at the trigger (0.2-3.6 s late)
         # snapshot = one ring-buffer recorder subscribed before the trigger
         self.video_mode = str(self.declare_parameter("video_mode", "spawn").value).strip()
-        buffer_gb = float(self.declare_parameter("video_buffer_gb", 6.5).value)
+        buffer_gb = float(self.declare_parameter("video_buffer_gb", 5.5).value)
         write_timeout = float(self.declare_parameter("video_write_timeout", 180.0).value)
         if self.video_mode not in ("spawn", "snapshot"):
             raise ValueError(f"video_mode must be 'spawn' or 'snapshot', got {self.video_mode!r}")
@@ -615,6 +645,7 @@ class TrialRecorderNode(Node):
         self.assay = AssayWriter(self, critical, exclude,
                                  enabled=bool(self.save_dir))
         if self.video_mode == "snapshot" and self.want_video and self.save_dir:
+            _check_ram(self.get_logger(), buffer_gb)
             self.video = SnapshotVideoRecorder(
                 self, video_topics, os.path.abspath(os.path.expanduser(self.save_dir)),
                 buffer_gb * 1e9, write_timeout)

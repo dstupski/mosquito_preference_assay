@@ -140,8 +140,8 @@ ros2 launch mosquito_preference_assay arena_experiment.launch.py \
 
 # --- TESTING: snapshot video mode (no video start-up gap) -------------------
 # Same session, but the video recorder subscribes at launch and keeps the last
-# 6.5 GB (~21 s at 100 fps) in RAM; each trial's video then includes ~6 s
-# BEFORE the trigger. Needs ~13 GB free RAM. Wait for "video buffer READY" in
+# 5.5 GB (~17.7 s at 100 fps) in RAM; each trial's video then includes ~2.7 s
+# BEFORE the trigger. Needs ~11 GB free RAM. Wait for "video buffer READY" in
 # the log before introducing an animal / re-arming. After each trial check the
 # line "video bag written ...: from X s before the trigger" -- an ERROR there
 # means raise video_buffer_gb.
@@ -150,7 +150,7 @@ ros2 launch mosquito_preference_assay arena_experiment.launch.py \
 #     experiment_file:=sippell_retest_experiment \
 #     save_dir:=/mnt/data/$(date +%F) \
 #     stimuli_when_armed:=true \
-#     video_mode:=snapshot video_buffer_gb:=6.5
+#     video_mode:=snapshot video_buffer_gb:=5.5
 
 # That is the whole run. It picks up your projector alignment, your trigger
 # zone, your monitor and your detection camera on its own -- everything

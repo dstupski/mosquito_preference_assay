@@ -74,10 +74,11 @@ Arguments
                                 RAM ring buffer and write it when the trial
                                 ends -- no start-up gap, and the seconds
                                 BEFORE the trigger are kept too
-    video_buffer_gb  6.5        snapshot mode: ring buffer size. Must hold the
+    video_buffer_gb  5.5        snapshot mode: ring buffer size. Must hold the
                                 trial plus the pre-trigger time you want:
-                                ~311 MB/s at 100 fps (6.5 GB = ~21 s), ~622
-                                MB/s at 200 fps. Peak RAM is ~2x this
+                                ~311 MB/s at 100 fps (5.5 GB = ~17.7 s, i.e.
+                                ~2.7 s before a 15 s trial), ~622 MB/s at 200
+                                fps. Peak RAM is ~2x this
     video_write_timeout 180     snapshot mode: seconds allowed for writing the
                                 buffer to disk after a trial
     record           true       false = no bags at all (dry run)
@@ -144,7 +145,7 @@ def generate_launch_description():
         DeclareLaunchArgument("record_video", default_value="true"),
         DeclareLaunchArgument("record", default_value="true"),
         DeclareLaunchArgument("video_mode", default_value="spawn"),
-        DeclareLaunchArgument("video_buffer_gb", default_value="6.5"),
+        DeclareLaunchArgument("video_buffer_gb", default_value="5.5"),
         DeclareLaunchArgument("video_write_timeout", default_value="180"),
         DeclareLaunchArgument("trigger_topic", default_value=DEFAULT_TRIGGER_TOPIC),
     ]
@@ -275,7 +276,7 @@ def generate_launch_description():
                                                         value_type=bool),
                          "video_topics": video_topics,
                          "video_mode": video_mode,
-                         "video_buffer_gb": float(_arg(context, "video_buffer_gb") or 6.5),
+                         "video_buffer_gb": float(_arg(context, "video_buffer_gb") or 5.5),
                          "video_write_timeout": write_timeout}])
 
         # The sketch exiting is what ends the run: it closes both bags. Target
